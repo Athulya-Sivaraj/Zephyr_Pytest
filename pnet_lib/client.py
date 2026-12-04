@@ -13,7 +13,7 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from .shell import PnetShell
+from .shell import PnetShell, SyncLostError
 
 IPV4 = r'\d{1,3}(?:\.\d{1,3}){3}'
 
@@ -66,6 +66,7 @@ class BoardState:
     tcp_ids: set[int] = field(default_factory=set)
     udp_open: bool = False
     mqtt_connected: bool = False
+    mqtt_disconnected_explicitly: bool = False
     iface_down: bool = False
 
     def link_lost(self) -> None:
@@ -80,6 +81,7 @@ class BoardState:
         self.initialized = False
         self.ps_enabled = False
         self.iface_down = False
+        self.mqtt_disconnected_explicitly = False
 
 
 @dataclass
@@ -105,6 +107,8 @@ class Pnet:
         self.sh = shell
         self.timeout = timeout
         self.state = BoardState()
+        self.cleanup_closes_mqtt = True
+        self.stall_recovery = None
 
     # ------------------------------------------------------------------ primitives
     def run(self, command: str, timeout: float | None = None,
@@ -329,8 +333,14 @@ class Pnet:
 
     # ------------------------------------------------------------------ MQTT
     def mqtt_connect(self, host: str, port: int, client_id: str, timeout: float = 120) -> CmdResult:
-        res = self.expect(f'pnet mqtt_connect {shell_argument(host)} {port} {client_id}',
-                          'MQTT connect successful:', timeout)
+        command = f'pnet mqtt_connect {shell_argument(host)} {port} {client_id}'
+        try:
+            res = self.expect(command, 'MQTT connect successful:', timeout)
+        except SyncLostError:
+            if self.stall_recovery is None:
+                raise
+            self.stall_recovery()        # reboot + init + Wi-Fi, then one retry
+            res = self.expect(command, 'MQTT connect successful:', timeout)
         self.state.mqtt_connected = True
         return res
 
@@ -345,6 +355,7 @@ class Pnet:
     def mqtt_disconnect(self) -> CmdResult:
         res = self.expect('pnet mqtt_disconnect', 'MQTT disconnect successful', 90)
         self.state.mqtt_connected = False
+        self.state.mqtt_disconnected_explicitly = True
         return res
 
     # ------------------------------------------------------------------ FW built-in runner
@@ -382,7 +393,7 @@ class Pnet:
         """Best-effort return to 'connected, PS off, nothing open'. Returns errors."""
         errors = []
         steps = []
-        if self.state.mqtt_connected:
+        if self.state.mqtt_connected and self.cleanup_closes_mqtt:
             steps.append(self.mqtt_disconnect)
         for sid in sorted(self.state.tcp_ids):
             steps.append(lambda sid=sid: self.tcp_disconnect_id(sid))

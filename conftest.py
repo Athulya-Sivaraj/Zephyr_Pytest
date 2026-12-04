@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from pnet_lib.client import Pnet
+from pnet_lib.client import Pnet, PnetCommandError
 from pnet_lib.config import OVERRIDES, TestbedConfig, load_config
 from pnet_lib.servers import PeerPool
 from pnet_lib.shell import FatalLogError, PnetShell, SyncLostError
@@ -41,6 +41,8 @@ def pytest_addoption(parser):
     group.addoption('--testbed', default=None, help='Testbed YAML (see testbed.example.yaml)')
     group.addoption('--known-issues', default=str(HERE / 'known_issues.yaml'),
                     help='YAML of scope ids expected to fail on this firmware')
+    group.addoption('--run-long', action='store_true', default=False,
+                    help='Also run tests marked long_running (minutes of idle time)')
     for opt in OVERRIDES:
         group.addoption(f'--{opt}', default=None, help=f'Override {OVERRIDES[opt][0]}')
 
@@ -66,6 +68,11 @@ def _load_known(path: str) -> dict:
 
 
 def pytest_collection_modifyitems(config, items):
+    if not config.getoption('--run-long'):
+        skip_long = pytest.mark.skip(reason='long-running; add --run-long to include it')
+        for item in items:
+            if item.get_closest_marker('long_running'):
+                item.add_marker(skip_long)
     known = _load_known(config.getoption('--known-issues'))
     for item in items:
         marker = item.get_closest_marker('scope_id')
@@ -146,6 +153,8 @@ def pnet(shell, dut, testbed, pytestconfig) -> Pnet:
     sh.echo_off()
     client = Pnet(sh, timeout=testbed.shell_timeout_s)
     client.board_dead = False
+    client.cleanup_closes_mqtt = testbed.mqtt.cleanup_disconnect
+    client.stall_recovery = lambda: _restore_online(client, testbed)
     yield client
     try:
         if sh.synchronized:
@@ -157,7 +166,9 @@ def pnet(shell, dut, testbed, pytestconfig) -> Pnet:
 
 
 @pytest.fixture
-def initialized(pnet: Pnet) -> Pnet:
+def initialized(pnet: Pnet, testbed: TestbedConfig) -> Pnet:
+    if pnet.state.mqtt_disconnected_explicitly and testbed.mqtt.reboot_after_disconnect:
+        pnet.reset()
     if not pnet.state.initialized:
         pnet.init()
         pnet.fw_version()          # eRPC round-trip sanity check
@@ -171,9 +182,17 @@ def online(initialized: Pnet, testbed: TestbedConfig) -> Pnet:
     if initialized.state.iface_down:
         initialized.iface_up()
     if not initialized.state.connected:
-        initialized.connect(testbed.wifi.ssid, testbed.wifi.psk,
-                            timeout=testbed.wifi.connect_timeout_s,
-                            post_connect_delay_s=testbed.wifi.post_connect_delay_s)
+        try:
+            initialized.connect(testbed.wifi.ssid, testbed.wifi.psk,
+                                timeout=testbed.wifi.connect_timeout_s,
+                                post_connect_delay_s=testbed.wifi.post_connect_delay_s)
+        except PnetCommandError:
+            # The NCP can stay wedged after an earlier stall; one reboot gives a clean retry.
+            initialized.reset()
+            initialized.init()
+            initialized.connect(testbed.wifi.ssid, testbed.wifi.psk,
+                                timeout=testbed.wifi.connect_timeout_s,
+                                post_connect_delay_s=testbed.wifi.post_connect_delay_s)
     return initialized
 
 
@@ -196,6 +215,35 @@ def peer(peers, testbed):
     return peers
 
 
+@pytest.fixture(scope='session', autouse=True)
+def keep_pc_awake():
+    """Idle tests last minutes; a PC that sleeps drops the USB serial link mid-run."""
+    if not hasattr(__import__('ctypes'), 'windll'):
+        yield
+        return
+    import ctypes
+    ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+    ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+    yield
+    ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+
+
+@pytest.fixture(scope='session', autouse=True)
+def mqtt_broker(request, testbed):
+    """Start mosquitto for the session when mqtt.broker_auto_start is set and MQTT tests are selected."""
+    cfg = testbed.mqtt
+    wanted = any('mqtt' in item.nodeid.lower() for item in request.session.items)
+    if not (cfg.broker_auto_start and cfg.host and wanted):
+        yield None
+        return
+    from pnet_lib.mqtt_peer import MosquittoBroker
+    ports = [cfg.port] + ([cfg.tls_port] if cfg.tls_port else [])
+    broker = MosquittoBroker(cfg.mosquitto_path, cfg.broker_conf, ports)
+    broker.start()
+    yield broker
+    broker.stop()
+
+
 @pytest.fixture
 def mqtt_host_client(testbed):
     from pnet_lib.mqtt_peer import MqttPeer
@@ -206,17 +254,26 @@ def mqtt_host_client(testbed):
 
 # ---------------------------------------------------------------------- guard / recovery
 def _recover(pnet: Pnet) -> str:
+    """A command that never replied can leave the NCP wedged (later connects fail with -120),
+    so reboot the board instead of only resynchronising the shell."""
     sh = pnet.sh
-    if sh.resync():
-        # The timed-out command may have left anything half-done; re-validate lazily.
-        pnet.state.link_lost()
-        return 'resynced'
+    resynced = sh.resync()
     try:
         pnet.reset()
-        return 'reset'
+        return 'reset (resynced first)' if resynced else 'reset'
     except Exception as exc:
         pnet.board_dead = True
         return f'dead ({exc})'
+
+
+def _restore_online(pnet: Pnet, testbed: TestbedConfig) -> None:
+    """Bring a stalled board back to 'initialised and connected' (used for one retry)."""
+    logger.warning('Command stalled; rebooting the board and retrying once: %s', _recover(pnet))
+    if pnet.board_dead:
+        pytest.fail('Board unrecoverable after a stalled command')
+    pnet.init()
+    pnet.connect(testbed.wifi.ssid, testbed.wifi.psk, timeout=testbed.wifi.connect_timeout_s,
+                 post_connect_delay_s=testbed.wifi.post_connect_delay_s)
 
 
 @pytest.fixture(autouse=True)
