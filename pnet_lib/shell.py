@@ -29,6 +29,8 @@ DEFAULT_FATAL_PATTERNS = (
     r'\*\*\*\s*Booting Zephyr',      # unexpected reboot (suppressed while expect_reboot)
 )
 BOOT_PATTERN = re.compile(r'\*\*\*\s*Booting Zephyr')
+SEND_CHUNK = 24              # bytes per UART write; well below the firmware's 64-byte RX ring buffer
+SEND_GAP_S = 0.004           # pause after each chunk so the shell thread can drain the ring buffer
 
 
 def strip_ansi(text: str) -> str:
@@ -83,6 +85,15 @@ class PnetShell:
             lines, self.fatal_lines = self.fatal_lines, []
             raise FatalLogError('Fatal output on UART:\n' + '\n'.join(lines))
 
+    def _send(self, text: str) -> None:
+        """Write in small paced chunks. The firmware's shell RX ring buffer is only 64 bytes, so a
+        command plus marker sent in one burst overflows it whenever the shell thread is busy
+        (log: 'shell_uart: RX ring buffer full') and the marker is lost."""
+        data = text.encode()
+        for i in range(0, len(data), SEND_CHUNK):
+            self.dut.write(data[i:i + SEND_CHUNK])
+            time.sleep(SEND_GAP_S)
+
     # ------------------------------------------------------------------ commands
     def exec(self, command: str, timeout: float | None = None,
              print_output: bool = True) -> list[str]:
@@ -92,7 +103,9 @@ class PnetShell:
         self.drain()
         marker = f'PNET{uuid.uuid4().hex[:12]}'
         logger.info('Running command: %s', command if print_output else command.split()[0:2])
-        self.dut.write(f'{command}\nshell echo {marker}\n'.encode())
+        self._send(f'{command}\n')
+        time.sleep(SEND_GAP_S * 5)
+        self._send(f'shell echo {marker}\n')
         # (?<!echo ) skips the echoed "shell echo PNET..." line if shell echo is on.
         try:
             lines = self.dut.readlines_until(regex=rf'(?<!echo ){marker}',

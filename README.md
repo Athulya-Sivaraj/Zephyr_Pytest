@@ -4,6 +4,9 @@ Host: nRF54LM20 (Zephyr, `pnet` shell) · NCP: RA6W2 over eRPC. Runs on the Twis
 harness (`twister_harness`). Test ids (`@pytest.mark.scope_id("TCP-001")`) match the
 **Test Scope** workbook (`pnet_automation_test_scope.xlsx`).
 
+For cloning, PC and board setup, the testbed, broker, and per-group commands,
+see the separate [setup guide](SETUP.md).
+
 ## Layout
 
 ```
@@ -23,16 +26,18 @@ tests/
   test_02_wifi.py         WIFI  functional
   test_03_dns.py          DNS   functional
   test_04_tcp.py          TCP   functional
-  test_05_multisocket.py  SOCK  functional (4 sockets)
+  test_05_multisocket.py  SOCK  functional (3 usable sockets)
   test_06_udp.py          UDP   functional
   test_07_mqtt.py         MQTT  functional
   test_08_powersave.py    PS    power
   test_10_perf.py         PERF  perf (zperf ↔ iperf 2)
+  test_11_mqtt_extended.py MQTT TLS/port selection, invalid host/port/QoS, payload content and limits, QoS 1 ack, keepalive
   test_12_negative.py     NEG   negative
   test_13_recovery.py     REC   recovery
   test_14_stress.py       STR   stress
   test_15_soak.py         SOAK  soak
   test_16_fw_runner.py    RUN   firmware test_run / test_run_all
+  test_17_multisocket_extended.py SOCK  4-slot capacity, id validation, isolation, mixed TCP/UDP/MQTT, link loss, PS+DNS
   test_99_disruptive.py   reset / host-reset / assert (runs last)
 ```
 
@@ -54,20 +59,10 @@ tests/
 | No cleanup between tests | After each test: close tracked sockets / UDP / MQTT, `ps 0`, `iface_up` |
 | — | UART tail attached to failing tests; metrics via `record_property` in the junit XML |
 
-## Setup (Windows CMD, Zephyr root)
+## Setup
 
-```bat
-set ZEPHYR_BASE=%CD%
-set PYTHONPATH=%ZEPHYR_BASE%\scripts\pylib\pytest-twister-harness\src;%ZEPHYR_BASE%\scripts\pylib\twister;%PYTHONPATH%
-pip install pyyaml paho-mqtt
-copy <suite>\testbed.example.yaml <suite>\testbed.local.yaml   & rem edit it
-set PNET_PSK=<psk>
-west build -p always -b nrf54lm20dk/nrf54lm20a/cpuapp <pnet app> -d build_pnet
-west flash -d build_pnet
-```
-
-Allow `python.exe` through Windows Firewall for the peer ports (TCP 10001-10004, UDP 10101-10104 by
-default), or the DUT's connects to the local peer will time out.
+Follow [SETUP.md](SETUP.md) for the Windows prerequisites, existing firmware
+build, Wi-Fi and IP settings, Mosquitto, and hardware runner configuration.
 
 ## Running
 
@@ -154,6 +149,44 @@ A test is skipped with the reason when the testbed lacks something:
 `mqtt`, `mqtt_tls`, `host_mqtt` (paho installed), `iperf`, and any lab capability listed under
 `capabilities:` (`ap_control`, `ppk2`, `ncp_reset`, `allow_assert`).
 
+## MQTT tests
+
+Set `mqtt.host` in `testbed.local.yaml` to the broker's LAN address reachable from the board,
+`mqtt.port` to its plain listener (usually 1883), and `mqtt.tls_port` to 8883 when the broker has a
+TLS listener there. Install `paho-mqtt` on the test host for publish/subscribe delivery checks.
+The firmware selects TLS by port 8883 but currently does not verify the broker certificate; TLS
+tests therefore check transport and message delivery, not CA trust.
+
+Set `mqtt.broker_auto_start: true` (with `mosquitto_path` and `broker_conf`) and the suite starts and
+stops Mosquitto itself. Other MQTT testbed options:
+
+- `cleanup_disconnect: false` keeps the MQTT session open between tests, like a manual session; the
+  next `mqtt_connect` replaces it.
+- `reboot_after_disconnect: true` reboots the board before the test that follows an explicit
+  `pnet mqtt_disconnect`.
+- Tests marked `long_running` (keepalive idle, power-save idle, Wi-Fi reconnect, 3 s and 5 s publish
+  intervals) are skipped unless you add `--run-long`.
+
+Flashing needs `west` and `nrfutil` on PATH and, for this bench,
+`--runner=nrfutil --device-id=<J-Link serial>`.
+
+Run the core MQTT tests with the helper script (opens no extra setup; it clears stale `PNET_*`
+overrides, then runs `pnet init` -> `pnet connect` -> the MQTT tests):
+
+```bat
+powershell -ExecutionPolicy Bypass -File run_mqtt_tests.ps1
+powershell -ExecutionPolicy Bypass -File run_mqtt_tests.ps1 tests\test_07_mqtt.py -k round_trip
+powershell -ExecutionPolicy Bypass -File run_mqtt_tests.ps1 --run-long
+```
+
+Or call pytest directly:
+
+```bat
+python -m pytest --twister-harness --device-type=hardware --device-serial=COM25 ^
+  --platform=nrf54lm20dk/nrf54lm20a/cpuapp --build-dir=<path>\build_pnet ^
+  --testbed=testbed.local.yaml tests/test_07_mqtt.py tests/test_11_mqtt_extended.py
+```
+
 ## Known issues
 
 `known_issues.yaml` maps a scope id (optionally `ID[param]`) to a reason. Those tests run as
@@ -181,7 +214,9 @@ Anything you open via `Pnet` is closed automatically after the test.
 - The whole suite was run against a **simulated board** (fake DUT with real sockets to the local
   peers): 208 tests collect; flows, fixtures, cleanup, known-issue xfail, skips, timeout recovery,
   fatal-log detection, reset/re-init and soak parsing behave as intended.
-- **Not yet run on hardware.** Check these on the first real run:
+- MQTT and extended multisocket cases have also been run on hardware. Results
+  depend on the firmware and testbed; some cases have failed or been skipped.
+  Check these when adapting the suite to another setup:
   - `pnet` help parsing (`subcommands()`) against the real help text
   - async DNS: A-record lines before or after `DNS resolve complete` (both are handled)
   - error wording for negative tests (they assert "no success line + shell alive", not a message)
@@ -197,7 +232,7 @@ firmware version query. It needs no AP or peer server.
 
 Need lab equipment / fixtures: WIFI-007/008/010/011/012/013/016, DNS-010, REC-001/002/005/006/007,
 SOAK-002, PWR-001..004, BU-007.
-Need firmware support: MQTT-002/003/004/011, PS-014/015, CONC-002/003/007.
-Straightforward next additions: DNS-004, TCP-005/012/013, SOCK-008/009/011, UDP-004/005,
-MQTT-006/008/012/016/019, PS-004/012, PERF-002/006, STR-002/006..009, SOAK-003..005, RUN-003,
+Need firmware support: MQTT-003/004/011, PS-014/015, CONC-002/003/007.
+Straightforward next additions: DNS-004, TCP-005/012/013, SOCK-008/011, UDP-004/005,
+MQTT-008/012/016/019, PS-004/012, PERF-002/006, STR-002/006..009, SOAK-003..005, RUN-003,
 CONC-004/005 (separate multi_threaded_app image).

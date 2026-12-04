@@ -46,7 +46,11 @@ class PeerConfig:
     bind: str = '0.0.0.0'
     tcp_base_port: int = 10001   # socket id N uses tcp_base_port + N
     udp_base_port: int = 10101
-    max_sockets: int = 4
+    max_sockets: int = 4         # socket ids 0..3 exist in the firmware, so the suite runs 4 peers
+    # The DNS resolver keeps one of the firmware's 4 socket slots after Wi-Fi connects, so only this
+    # many sockets (TCP and UDP together) can be open at once; the next connect fails with
+    # 'No free socket slot (max 4)'. Measured on the bench, not a guess.
+    usable_sockets: int = 3
 
 
 @dataclass
@@ -63,6 +67,16 @@ class MqttConfig:
     topic_prefix: str = 'pnet/pytest'
     client_id: str = 'pnet-pytest'
     verify_with_host_client: bool = True   # needs paho-mqtt on the PC
+    # When true the suite starts mosquitto for the session and stops it afterwards.
+    broker_auto_start: bool = False
+    mosquitto_path: str = r'C:\Program Files\mosquitto\mosquitto.exe'
+    broker_conf: str = ''        # mosquitto.conf with the plain (port) and TLS (tls_port) listeners
+    # Manual use never runs `pnet mqtt_disconnect` between steps, so by default the suite does not
+    # close the MQTT session after every test either; the next mqtt_connect replaces it.
+    cleanup_disconnect: bool = True
+    # An explicit mqtt_disconnect changes the board's power-save behaviour until the next boot;
+    # reboot before the next test so every test starts from the same state as a manual session.
+    reboot_after_disconnect: bool = False
 
 
 @dataclass
@@ -110,7 +124,11 @@ def _merge(obj: Any, data: dict) -> None:
         if dataclasses.is_dataclass(current):
             _merge(current, data[f.name] or {})
         else:
-            setattr(obj, f.name, data[f.name])
+            value = data[f.name]
+            if isinstance(current, str) and not isinstance(value, str):
+                raise ValueError(f"Testbed YAML '{f.name}' must be a quoted string "
+                                 f"(e.g. {f.name}: '...'), got {type(value).__name__}")
+            setattr(obj, f.name, value)
 
 
 # CLI option name -> (dotted config path, env var, type)
@@ -149,6 +167,20 @@ def detect_local_ip() -> str:
             return '127.0.0.1'
 
 
+def _check_host(name: str, host: str, env_var: str) -> None:
+    """Fail at start-up, not in every test, when the broker address is a typo or a placeholder."""
+    try:
+        ipaddress.IPv4Address(host)
+        return
+    except ValueError:
+        pass
+    try:
+        socket.gethostbyname(host)
+    except OSError:
+        source = f' (environment variable {env_var} is set and overrides the YAML)' if os.environ.get(env_var) else ''
+        raise ValueError(f"{name} {host!r} is not an IPv4 address or a resolvable host name{source}") from None
+
+
 def load_config(path: str | None, cli: dict[str, Any]) -> TestbedConfig:
     cfg = TestbedConfig()
     if path:
@@ -170,6 +202,8 @@ def load_config(path: str | None, cli: dict[str, Any]) -> TestbedConfig:
         cfg.peer.ip = detect_local_ip()
     if cfg.peer.ip:
         ipaddress.IPv4Address(cfg.peer.ip)
+    if cfg.mqtt.host:
+        _check_host('mqtt.host', cfg.mqtt.host, OVERRIDES['mqtt-host'][1])
     for port in (cfg.peer.tcp_base_port, cfg.peer.udp_base_port):
         if not 1 <= port <= 65535 - cfg.peer.max_sockets:
             raise ValueError(f'port {port} out of range')

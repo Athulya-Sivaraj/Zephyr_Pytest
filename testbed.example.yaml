@@ -24,6 +24,7 @@ peer:
   tcp_base_port: 10001           # socket id N -> 10001 + N
   udp_base_port: 10101
   max_sockets: 4
+  usable_sockets: 3              # open at once (TCP+UDP); DNS holds the 4th firmware slot
 
 dns:
   host: example.com
@@ -32,7 +33,7 @@ dns:
 mqtt:
   host: ''                       # e.g. this PC running mosquitto
   port: 1883
-  tls_port: 0                    # 8883 once pnet mqtt_connect supports TLS
+  tls_port: 8883                  # TLS is selected by firmware when connecting to port 8883
   topic_prefix: pnet/pytest
   client_id: pnet-pytest
   verify_with_host_client: true  # needs paho-mqtt
