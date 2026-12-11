@@ -16,6 +16,9 @@ from dataclasses import dataclass, field
 from .shell import PnetShell, SyncLostError
 
 IPV4 = r'\d{1,3}(?:\.\d{1,3}){3}'
+DNS_ADDR = rf'\bA:\s+({IPV4})\b'
+DNS_ERROR = r'(?i:DNS failed to resolve|DNS resolve failed|not a (?:valid )?hostname|invalid hostname)'
+DNS_COMPLETE = 'DNS resolve complete'
 
 
 def shell_argument(value: str) -> str:
@@ -212,27 +215,38 @@ class Pnet:
             return False
 
     # ------------------------------------------------------------------ DNS
-    def resolve(self, host: str, mode: str = 'sync', timeout: float = 60) -> list[str]:
-        """Return the A records; raises if none."""
+    def resolve_output(self, host: str, mode: str = 'sync', timeout: float = 60) -> CmdResult:
+        """Return the DNS transcript, including explicit resolver errors."""
         if mode not in ('sync', 'async'):
             raise ValueError(mode)
+        deadline = time.monotonic() + timeout
         res = self.run(f'pnet resolve {shell_argument(host)} {mode}', timeout)
-        if mode == 'async':
-            if 'DNS query sent' not in res.text:
-                raise PnetCommandError(f'Async DNS not sent\n{res}')
-            if not re.search(r'DNS resolve (?:complete|failed)', res.text):
-                try:
-                    res.lines += self.sh.wait_for(r'DNS resolve (?:complete|failed)', timeout)
-                except TimeoutError as exc:
-                    raise PnetCommandError(f'Async DNS did not complete in {timeout}s') from exc
-            if 'DNS resolve complete' not in res.text:
-                raise PnetCommandError(f'Async DNS failed\n{res}')
-            if not re.search(rf'\bA:\s+{IPV4}', res.text):
-                try:                    # address lines may follow the "complete" line
-                    res.lines += self.sh.wait_for(rf'\bA:\s+{IPV4}', timeout=2)
-                except TimeoutError:
-                    pass
-        addrs = re.findall(rf'\bA:\s+({IPV4})', res.text)
+        if mode == 'sync' or res.search(DNS_ERROR):
+            return res
+        if 'DNS query sent' not in res.text:
+            raise PnetCommandError(f'Async DNS not sent\n{res}')
+
+        # The shell marker can split the address and terminal callback lines.
+        while not res.search(DNS_ERROR):
+            complete = res.has(DNS_COMPLETE)
+            if complete and res.search(DNS_ADDR):
+                break
+            remaining = deadline - time.monotonic()
+            awaited = DNS_ADDR if complete else DNS_COMPLETE
+            try:
+                if remaining <= 0:
+                    raise TimeoutError
+                res.lines += self.sh.wait_for(rf'{awaited}|{DNS_ERROR}', remaining)
+            except TimeoutError as exc:
+                raise PnetCommandError(f'Async DNS missing {awaited!r} within {timeout}s\n{res}') from exc
+        return res
+
+    def resolve(self, host: str, mode: str = 'sync', timeout: float = 60) -> list[str]:
+        """Return the A records; raises if the query failed or no record was returned."""
+        res = self.resolve_output(host, mode, timeout)
+        if res.search(DNS_ERROR):
+            raise PnetCommandError(f'DNS failed for {host} ({mode})\n{res}')
+        addrs = re.findall(DNS_ADDR, res.text)
         if not addrs:
             raise PnetCommandError(f'No A record for {host} ({mode})\n{res}')
         return addrs
@@ -259,7 +273,10 @@ class Pnet:
         return self.expect('pnet psr', 'Wifi power save configs setup done')
 
     def ps_li(self, interval: int) -> CmdResult:
-        return self.expect(f'pnet ps_li {interval}', 'Done')
+        res = self.expect(f'pnet ps_li {interval}', 'Done')
+        # All LI values need stabilization time before connection
+        time.sleep(2)
+        return res
 
     def test_ps_toggle(self, count: int, on_ms: int, off_ms: int, timeout: float = 300) -> LoopResult:
         res = self.run(f'pnet test_ps_toggle {count} {on_ms} {off_ms}', timeout)
